@@ -48,6 +48,17 @@ void restore_connectivity(
     components_per_partition.push_back(components.size());
   }
 
+  vec<size_t> component_weight(phg.initialNumNodes(), 0);
+  for (const auto& block : components_per_block) {
+    for (const auto& component : block) {
+      size_t weight = 0;
+      for (const HypernodeID node : component.nodes) weight += phg.nodeWeight(node);
+      for (const HypernodeID node : component.nodes) component_weight[node] = weight;
+    }
+  }
+  Bitset moved_nodes;
+  moved_nodes.resize(phg.initialNumNodes());
+
 
   ////// just throw components over
   for (vec<connected_components::ComponentInfo>& super_component : super_components) {
@@ -60,12 +71,14 @@ void restore_connectivity(
 
     for (const connected_components::ComponentInfo& component : super_component) {
       // find partition to move component to
-      if (components_per_partition[component.partition] <= 1) {
+      if (moved_nodes.isSet(component.nodes.front()) ||
+          components_per_partition[component.partition] <= 1) {
         continue;
       }
 
       PartitionID move_to             = kInvalidPartition;
-      HyperedgeWeight best_imbalance  = std::numeric_limits<int32_t>::max();
+      size_t best_partition_weight = 0;
+      size_t best_component_weight = 0;
 
       Bitset node_colored;
       node_colored.resize(phg.initialNumNodes());
@@ -103,8 +116,12 @@ void restore_connectivity(
                 continue;
               }
 
-              if (phg.partWeight(part_id) + component.weight < best_imbalance) {
-                best_imbalance = phg.partWeight(part_id) + component.weight;
+              if (move_to == kInvalidPartition ||
+                  component_weight[incident_hn] > best_component_weight ||
+                  (component_weight[incident_hn] == best_component_weight &&
+                   phg.partWeight(part_id) + component.weight > best_partition_weight)) {
+                best_component_weight = component_weight[incident_hn];
+                best_partition_weight = phg.partWeight(part_id) + component.weight;
                 move_to = part_id;
               }
 
@@ -120,6 +137,7 @@ void restore_connectivity(
       LOG << "moved component";
       for (const HypernodeID& node : component.nodes) {
         phg.changeNodePart(node, component.partition, move_to, DynamicConnectivityStrategy::do_nothing);
+        moved_nodes.set(node);
       }
 
     }
