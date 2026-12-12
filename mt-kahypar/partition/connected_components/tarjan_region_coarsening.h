@@ -301,7 +301,6 @@ private:
 
     if (_context.extra_options.tarjan_min_max_region) {
       
-      //// ai code start
       vec<size_t> largest_child_subtree(region_info.size(), 0);
       for (RegionID region_id = 0; region_id < region_info.size(); ++region_id) {
         const RegionID parent = region_to_parent[region_id];
@@ -330,7 +329,6 @@ private:
           best_region[head] = region_id;
         }
       }
-      //// ai code end
     } else {
       for (RegionID region_id = 0; region_id < region_info.size(); ++region_id) {
         RegionID head = region_to_head[region_id];

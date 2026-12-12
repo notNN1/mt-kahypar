@@ -90,6 +90,15 @@ void logTuple(const std::tuple<bool, bool, size_t, size_t, double, HyperedgeWeig
 
 bool Metrics::isBetter(const Metrics& other, const Context& context) const {
   if (context.partition.use_new_metric) {
+    // if (imbalance.violates_balance && other.imbalance.violates_balance) {
+    //   const auto imbalanced_key = [](const Metrics& metric) {
+    //     return std::tuple{metric.connectivity.extra_components_count,
+    //                       metric.connectivity.inefficient_components_count,
+    //                       metric.imbalance.imbalance_value,
+    //                       metric.quality};
+    //   };
+    //   return imbalanced_key(*this) < imbalanced_key(other);
+    // }
     return this->to_tuple() < other.to_tuple();
   }
   else {
@@ -339,4 +348,4 @@ INSTANTIATE_FUNC_WITH_PARTITIONED_HG(CONNECTIVITY)
 
 } // namespace metrics
 
-} // namespace mt_kahypar 
+} // namespace mt_kahypar
