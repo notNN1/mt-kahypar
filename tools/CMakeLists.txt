@@ -69,3 +69,6 @@ target_link_libraries(EvaluatePartition MtKaHyPar-BuildTools)
 
 add_executable(VerifyPartition verify_partition.cc)
 target_link_libraries(VerifyPartition MtKaHyPar-BuildTools)
+
+add_executable(BenchConnectedComponents EXCLUDE_FROM_ALL bench_connected_components.cc)
+target_link_libraries(BenchConnectedComponents MtKaHyPar-BuildSources)

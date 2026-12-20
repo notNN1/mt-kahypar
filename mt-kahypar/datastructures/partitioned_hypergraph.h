@@ -38,6 +38,7 @@
 #include "mt-kahypar/utils/connected_component_stats.h"
 
 #include "mt-kahypar/datastructures/hypergraph_common.h"
+#include "mt-kahypar/datastructures/block_membership.h"
 #include "mt-kahypar/datastructures/connectivity_info.h"
 #include "mt-kahypar/datastructures/streaming_vector.h"
 #include "mt-kahypar/datastructures/synchronized_edge_update.h"
@@ -161,6 +162,7 @@ class PartitionedHypergraph {
   }
 
   void resetData() {
+    _membership.reset();
     tbb::parallel_invoke([&] {
     }, [&] {
       _part_ids.assign(_part_ids.size(), kInvalidPartition);
@@ -179,6 +181,7 @@ class PartitionedHypergraph {
   }
 
   void setHypergraph(Hypergraph& hypergraph) {
+    _membership.reset();
     _hg = &hypergraph;
     this->_cf.reset_connectivity(*this);
     mt_kahypar::utils::cc_debug.set_total_nodes(hypergraph.initialNumNodes());
@@ -343,11 +346,13 @@ class PartitionedHypergraph {
   // ! Enables a hypernode (must be disabled before)
   void enableHypernode(const HypernodeID u) {
     _hg->enableHypernode(u);
+    if (_membership.active() && partID(u) != kInvalidPartition) _membership.add(u, partID(u));
   }
 
   // ! Disable a hypernode (must be enabled before)
   void disableHypernode(const HypernodeID u) {
     _hg->disableHypernode(u);
+    if (_membership.active() && partID(u) != kInvalidPartition) _membership.remove(u, partID(u));
   }
 
   // ! Restores a degree zero hypernode
@@ -445,6 +450,14 @@ class PartitionedHypergraph {
       [&](const HypernodeID u, const HypernodeID v, const HyperedgeID he) {
         gain_cache.uncontractUpdateAfterReplacement(*this, u, v, he);
       });
+
+    // Partners received part IDs while disabled. Add them once the batch is active.
+    if (_membership.active()) {
+      tbb::parallel_for(UL(0), batch.size(), [&](const size_t i) {
+        const HypernodeID v = batch[i].v;
+        _membership.add(v, partID(v));
+      });
+    }
 
     if constexpr ( GainCache::initializes_gain_cache_entry_after_batch_uncontractions ) {
       tbb::parallel_for(UL(0), batch.size(), [&](const size_t i) {
@@ -564,6 +577,11 @@ class PartitionedHypergraph {
     return _part_ids[u];
   }
 
+  // Active assigned vertices grouped by block. Only valid during a read phase.
+  const vec<vec<HypernodeID>>& nodesPerBlock() const {
+    return _membership.get(*this);
+  }
+
   void extractPartIDs(Array<PartitionID>& part_ids) {
     // If we pass the input hypergraph to initial partitioning, then initial partitioning
     // will pass an part ID vector of size |V'|, where V' are the number of nodes of
@@ -572,6 +590,7 @@ class PartitionedHypergraph {
     // during main uncoarsening.
     if ( _part_ids.size() == part_ids.size() ) {
       std::swap(_part_ids, part_ids);
+      _membership.reset();
     } else {
       ASSERT(part_ids.size() <= _part_ids.size());
       tbb::parallel_for(UL(0), part_ids.size(), [&](const size_t i) {
@@ -584,6 +603,7 @@ class PartitionedHypergraph {
     ASSERT(p != kInvalidPartition && p < _k);
     ASSERT(_part_ids[u] == kInvalidPartition);
     _part_ids[u] = p;
+    if (_membership.active() && nodeIsEnabled(u)) _membership.add(u, p);
 
     this->_cf.moveVertex(DynamicConnectivityStrategy::do_nothing, *this, u, p);
   }
@@ -622,6 +642,7 @@ class PartitionedHypergraph {
       mt_kahypar::utils::cc_debug.increse_node_changes();
 
       _part_ids[u] = to;
+      _membership.move(u, from, to);
       _part_weights[from].fetch_sub(wu, std::memory_order_relaxed);
       report_success();
       SynchronizedEdgeUpdate sync_update;
@@ -817,6 +838,7 @@ class PartitionedHypergraph {
 
   // ! Reset partition (not thread-safe)
   void resetPartition() {
+    _membership.reset();
     _part_ids.assign(_part_ids.size(), kInvalidPartition, false);
     for (auto& x : _part_weights) x.store(0, std::memory_order_relaxed);
 
@@ -1390,6 +1412,7 @@ private:
 
   // ! Current block IDs of the vertices
   Array<PartitionID> _part_ids;
+  BlockMembership _membership;
 
   // ! Stores the pin count values and connectivity sets
   ConnectivityInformation _con_info;

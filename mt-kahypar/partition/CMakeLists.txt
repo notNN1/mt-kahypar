@@ -3,6 +3,7 @@ add_subdirectory(coarsening)
 add_subdirectory(refinement)
 add_subdirectory(initial_partitioning)
 add_subdirectory(connected_components)
+add_subdirectory(parallel_connectivity)
 add_subdirectory(mapping)
 add_subdirectory(registries)
 

@@ -4,3 +4,5 @@ add_subdirectory(coarsening)
 add_subdirectory(initial_partitioning)
 add_subdirectory(refinement)
 add_subdirectory(determinism)
+
+target_sources(mtkahypar_tests PRIVATE compute_components_parallel_test.cc)

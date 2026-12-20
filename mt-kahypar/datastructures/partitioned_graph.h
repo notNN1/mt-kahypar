@@ -37,6 +37,7 @@
 #include "kahypar-resources/meta/mandatory.h"
 
 #include "mt-kahypar/datastructures/hypergraph_common.h"
+#include "mt-kahypar/datastructures/block_membership.h"
 #include "mt-kahypar/datastructures/bitset.h"
 #include "mt-kahypar/datastructures/connectivity_set.h"
 #include "mt-kahypar/datastructures/synchronized_edge_update.h"
@@ -243,6 +244,7 @@ private:
   }
 
   void resetData() {
+    _membership.reset();
     tbb::parallel_invoke([&] {
     }, [&] {
       _part_ids.assign(_part_ids.size(), kInvalidPartition);
@@ -261,6 +263,7 @@ private:
   }
 
   void setHypergraph(Hypergraph& hypergraph) {
+    _membership.reset();
     _hg = &hypergraph;
   }
 
@@ -482,6 +485,14 @@ private:
         gain_cache.uncontractUpdateAfterReplacement(*this, u, v, e);
       });
 
+    // Partners received part IDs while disabled. Add them once the batch is active.
+    if (_membership.active()) {
+      tbb::parallel_for(UL(0), batch.size(), [&](const size_t i) {
+        const HypernodeID v = batch[i].v;
+        _membership.add(v, partID(v));
+      });
+    }
+
     if constexpr ( GainCache::initializes_gain_cache_entry_after_batch_uncontractions ) {
       tbb::parallel_for(UL(0), batch.size(), [&](const size_t i) {
         const Memento& memento = batch[i];
@@ -538,6 +549,11 @@ private:
     return _part_ids[u];
   }
 
+  // Active assigned vertices grouped by block. Only valid during a read phase.
+  const vec<vec<HypernodeID>>& nodesPerBlock() const {
+    return _membership.get(*this);
+  }
+
   void extractPartIDs(Array<PartitionID>& part_ids) {
     // If we pass the input hypergraph to initial partitioning, then initial partitioning
     // will pass an part ID vector of size |V'|, where V' are the number of nodes of
@@ -546,6 +562,7 @@ private:
     // during main uncoarsening.
     if ( _part_ids.size() == part_ids.size() ) {
       std::swap(_part_ids, part_ids);
+      _membership.reset();
     } else {
       ASSERT(part_ids.size() <= _part_ids.size());
       tbb::parallel_for(UL(0), part_ids.size(), [&](const size_t i) {
@@ -559,6 +576,7 @@ private:
     ASSERT(p != kInvalidPartition && p < _k);
     ASSERT(_part_ids[u] == kInvalidPartition);
     _part_ids[u] = p;
+    if (_membership.active() && nodeIsEnabled(u)) _membership.add(u, p);
   }
 
   void setNodePart(const HypernodeID u, PartitionID p) {
@@ -775,6 +793,7 @@ private:
 
   // ! Reset partition (not thread-safe)
   void resetPartition() {
+    _membership.reset();
     _part_ids.assign(_part_ids.size(), kInvalidPartition, false);
     _edge_sync.assign(_hg->maxUniqueID(), EdgeMove(), false);
     for (auto& weight : _part_weights) {
@@ -1170,6 +1189,7 @@ private:
         ASSERT(_edge_sync_is_dirty = true);
       }
       __atomic_store_n(&_part_ids[u], to, __ATOMIC_RELAXED);
+      _membership.move(u, from, to);
       DBG << "Done changing node part: " << V(u) << " >>>";
       return true;
     } else {
@@ -1280,6 +1300,7 @@ private:
 
   // ! Current block IDs of the vertices
   Array< PartitionID > _part_ids;
+  BlockMembership _membership;
 
   // ! Incrementing this counter invalidates all EdgeMove objects (see _edge_sync)
   // ! with a version < _edge_sync_version

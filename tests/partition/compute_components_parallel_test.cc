@@ -1,0 +1,217 @@
+#include <algorithm>
+#include <random>
+#include <tbb/global_control.h>
+#include "gtest/gtest.h"
+
+#include "mt-kahypar/definitions.h"
+#include "mt-kahypar/partition/refinement/gains/km1/km1_gain_cache.h"
+#include "mt-kahypar/partition/parallel_connectivity/connected_components/compute_components_parallel.h"
+
+namespace mt_kahypar {
+namespace {
+
+using Components = vec<connected_components::ConnectedComponent>;
+
+vec<vec<HypernodeID>> canonicalComponents(Components components) {
+  vec<vec<HypernodeID>> result;
+  for (auto& component : components) {
+    std::sort(component.nodes.begin(), component.nodes.end());
+    result.push_back(std::move(component.nodes));
+  }
+  std::sort(result.begin(), result.end());
+  return result;
+}
+
+template<typename PHG>
+void checkMembership(const PHG& phg) {
+  vec<vec<HypernodeID>> expected(phg.k());
+  for (const HypernodeID u : phg.nodes()) {
+    if (phg.partID(u) != kInvalidPartition) expected[phg.partID(u)].push_back(u);
+  }
+  auto actual = phg.nodesPerBlock();
+  for (auto& block : actual) std::sort(block.begin(), block.end());
+  EXPECT_EQ(expected, actual);
+
+  Context context(false);
+  vec<Components> sequential, concurrent;
+  connected_components::compute_components_per_block(phg, context, sequential);
+  parallel_connectivity::compute_components_per_block(phg, context, concurrent);
+  ASSERT_EQ(sequential.size(), concurrent.size());
+  for (size_t b = 0; b < sequential.size(); ++b) {
+    EXPECT_EQ(canonicalComponents(sequential[b]), canonicalComponents(concurrent[b]));
+  }
+}
+
+TEST(ParallelConnectedComponents, TracksMovesAndMultilevelProjection) {
+  auto fine = ds::StaticHypergraphFactory::construct(6, 2, {{0, 1, 2}, {3, 4, 5}});
+  auto coarse = ds::StaticHypergraphFactory::construct(3, 1, {{0, 1, 2}});
+  StaticPartitionedHypergraph phg(2, fine);
+  phg.setHypergraph(coarse);
+  phg.resetData();
+  phg.setNodePart(0, 0);
+  phg.setNodePart(1, 0);
+  checkMembership(phg);
+  phg.setNodePart(2, 1);
+  const auto strategy = DynamicConnectivityStrategy::do_nothing;
+  EXPECT_FALSE(phg.changeNodePartNoSync(0, 0, 1, 1, [] {}, strategy));
+  checkMembership(phg);
+  ASSERT_TRUE(phg.changeNodePartNoSync(0, 0, 1, strategy));
+  ASSERT_TRUE(phg.changeNodePartNoSync(1, 0, 1, strategy));
+  ASSERT_TRUE(phg.changeNodePartNoSync(2, 1, 0, strategy));
+  checkMembership(phg);
+
+  phg.setHypergraph(fine);
+  ds::Array<PartitionID> ids(6);
+  phg.extractPartIDs(ids);
+  phg.resetData();
+  phg.doParallelForAllNodes([&](HypernodeID u) {
+    phg.setOnlyNodePart(u, ids[u / 2]);
+  });
+  phg.initializePartition();
+  checkMembership(phg);
+  EXPECT_EQ(phg.nodesPerBlock()[1].size(), 4u);
+}
+
+#ifdef KAHYPAR_ENABLE_HIGHEST_QUALITY_FEATURES
+TEST(ParallelConnectedComponents, TracksEveryUncontractionBatch) {
+  auto hg = ds::DynamicHypergraphFactory::construct(
+    7, 4, {{0, 2}, {0, 1, 3, 4}, {3, 4, 6}, {2, 5, 6}});
+  DynamicPartitionedHypergraph phg(2, hg);
+  hg.registerContraction(1, 2);
+  hg.registerContraction(0, 1);
+  hg.registerContraction(4, 5);
+  hg.registerContraction(3, 4);
+  hg.registerContraction(6, 3);
+  hg.contract(2);
+  hg.contract(5);
+  auto hierarchy = hg.createBatchUncontractionHierarchy(2);
+  for (HypernodeID u : phg.nodes()) phg.setNodePart(u, 0);
+  checkMembership(phg);
+  Km1GainCache cache;
+  for (auto version = hierarchy.rbegin(); version != hierarchy.rend(); ++version) {
+    for (auto batch = version->rbegin(); batch != version->rend(); ++batch) {
+      phg.uncontract(*batch, cache);
+      checkMembership(phg);
+    }
+  }
+  EXPECT_EQ(phg.nodesPerBlock()[0].size(), 7u);
+}
+#endif
+
+#ifdef KAHYPAR_ENABLE_GRAPH_PARTITIONING_FEATURES
+TEST(ParallelConnectedComponents, TracksConcurrentGraphMoves) {
+  auto graph = ds::StaticGraphFactory::construct(512, 2, {{0, 1}, {2, 3}});
+  StaticPartitionedGraph phg(2, graph);
+  checkMembership(phg);
+  phg.doParallelForAllNodes([&](HypernodeID u) { phg.setOnlyNodePart(u, u % 2); });
+  phg.initializePartition();
+  checkMembership(phg);
+  phg.doParallelForAllNodes([&](HypernodeID u) {
+    phg.changeNodePart(u, u % 2, 1 - u % 2, DynamicConnectivityStrategy::do_nothing);
+  });
+  for (HypernodeID u : phg.nodes()) EXPECT_EQ(phg.partID(u), PartitionID(1 - u % 2));
+  checkMembership(phg);
+}
+#endif
+
+TEST(ParallelConnectedComponents, SeparatesBlocksButTraversesCutHyperedges) {
+  auto hg = ds::StaticHypergraphFactory::construct(8, 3,
+    {{0, 1, 2, 3}, {3, 4}, {5}}, nullptr, nullptr, true);
+  StaticPartitionedHypergraph phg(4, hg);
+  // Vertex 7 remains unassigned. Block 3 is empty.
+  for (HypernodeID u = 0; u < 7; ++u) {
+    phg.setOnlyNodePart(u, u < 2 ? 0 : (u < 5 ? 1 : 2));
+  }
+  Context context(false);
+  vec<Components> blocks;
+  parallel_connectivity::compute_components_per_block(phg, context, blocks);
+  ASSERT_EQ(blocks.size(), 4u);
+  EXPECT_EQ(canonicalComponents(blocks[0]), (vec<vec<HypernodeID>>{{0, 1}}));
+  EXPECT_EQ(canonicalComponents(blocks[1]), (vec<vec<HypernodeID>>{{2, 3, 4}}));
+  EXPECT_EQ(canonicalComponents(blocks[2]), (vec<vec<HypernodeID>>{{5}, {6}}));
+  EXPECT_TRUE(blocks[3].empty());
+
+  Components all;
+  parallel_connectivity::compute_components(phg, context, all);
+  EXPECT_EQ(canonicalComponents(all), (vec<vec<HypernodeID>>{{0, 1, 2, 3, 4}, {5}, {6}, {7}}));
+
+  // Reusing the output must replace the old components, including empty blocks.
+  phg.resetPartition();
+  for (HypernodeID u = 0; u < 7; ++u) {
+    phg.setOnlyNodePart(u, u < 5 ? 1 : 2);
+  }
+  parallel_connectivity::compute_components_per_block(phg, context, blocks);
+  EXPECT_TRUE(blocks[0].empty());
+  EXPECT_EQ(canonicalComponents(blocks[1]), (vec<vec<HypernodeID>>{{0, 1, 2, 3, 4}}));
+  parallel_connectivity::compute_components(phg, context, all);
+  EXPECT_EQ(all.size(), 4u);
+}
+
+TEST(ParallelConnectedComponents, ReusesEdgeMarksAcrossBlocksAndFindsDeepRoots) {
+  tbb::global_control limit(tbb::global_control::max_allowed_parallelism, 1);
+  // Descending pairs build a long parent chain. The last edge joins two pins
+  // in each block, so a worker must clear its marks between traversals.
+  vec<vec<HypernodeID>> edges;
+  for (HypernodeID u = 127; u > 0; --u) edges.push_back({u, u - 1});
+  edges.push_back({0, 128, 1, 129, 2, 130, 3, 131});
+  auto hg = ds::StaticHypergraphFactory::construct(132, edges.size(), edges);
+  StaticPartitionedHypergraph phg(4, hg);
+  for (HypernodeID u = 0; u < 132; ++u) phg.setOnlyNodePart(u, u % 4);
+  Context context(false);
+  vec<Components> blocks;
+  parallel_connectivity::compute_components_per_block(phg, context, blocks);
+  ASSERT_EQ(blocks.size(), 4u);
+  for (HypernodeID b = 0; b < 4; ++b) {
+    ASSERT_EQ(blocks[b].size(), 32u);
+    const auto sorted = canonicalComponents(blocks[b]);
+    EXPECT_EQ(sorted.front(), (vec<HypernodeID>{b, 128 + b}));
+  }
+  Components all;
+  parallel_connectivity::compute_components(phg, context, all);
+  ASSERT_EQ(all.size(), 1u);
+  EXPECT_EQ(all.front().nodes.size(), 132u);
+}
+
+TEST(ParallelConnectedComponents, MatchesSequentialAtDifferentWorkerCounts) {
+  Context context(false);
+  for (const size_t workers : {1, 2, 16}) {
+    tbb::global_control control(tbb::global_control::max_allowed_parallelism, workers);
+    for (unsigned seed = 0; seed < 30; ++seed) {
+      std::mt19937 rng(seed);
+      constexpr HypernodeID n = 128;
+      vec<vec<HypernodeID>> edges;
+      for (size_t e = 0; e < 64; ++e) {
+        vec<HypernodeID> pins;
+        for (size_t j = 1 + rng() % 8; j > 0; --j) pins.push_back(rng() % n);
+        std::sort(pins.begin(), pins.end());
+        pins.erase(std::unique(pins.begin(), pins.end()), pins.end());
+        edges.push_back(std::move(pins));
+      }
+      if (seed % 2 == 0) {
+        // A shared large hyperedge exercises concurrent pin iteration.
+        vec<HypernodeID> pins;
+        for (HypernodeID u = 0; u < n; ++u) pins.push_back(u);
+        edges.push_back(std::move(pins));
+      }
+      auto hg = ds::StaticHypergraphFactory::construct(n, edges.size(), edges);
+      StaticPartitionedHypergraph phg(32, hg);
+      for (HypernodeID u = 0; u < n; ++u) {
+        if (rng() % 10 != 0) phg.setOnlyNodePart(u, rng() % phg.k());
+      }
+      Components sequential, concurrent;
+      connected_components::compute_components(phg, context, sequential);
+      parallel_connectivity::compute_components(phg, context, concurrent);
+      EXPECT_EQ(canonicalComponents(sequential), canonicalComponents(concurrent));
+      vec<Components> sequential_blocks, concurrent_blocks;
+      connected_components::compute_components_per_block(phg, context, sequential_blocks);
+      parallel_connectivity::compute_components_per_block(phg, context, concurrent_blocks);
+      ASSERT_EQ(sequential_blocks.size(), concurrent_blocks.size());
+      for (size_t block = 0; block < sequential_blocks.size(); ++block) {
+        EXPECT_EQ(canonicalComponents(sequential_blocks[block]), canonicalComponents(concurrent_blocks[block]));
+      }
+    }
+  }
+}
+
+}  // namespace
+}  // namespace mt_kahypar
