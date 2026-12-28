@@ -24,6 +24,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <unordered_map>
+
 #include "mt-kahypar/datastructures/hypergraph_common.h"
 #include "mt-kahypar/parallel/stl/scalable_vector.h"
 
@@ -34,39 +37,75 @@ namespace mt_kahypar::parallel_connectivity {
 template<typename PartitionedHypergraph>
 class BFSSpanningTreeConnectivity {
  public:
+  explicit BFSSpanningTreeConnectivity(size_t extra_slots_per_vertex = 0) : _extra_slots(extra_slots_per_vertex) { }
+
   void reset(const PartitionedHypergraph& phg);
 
-  size_t size() const { 
-    return _parent.size(); 
+  size_t size() const {
+    return _tree.size();
   }
 
-  HypernodeID parent(HypernodeID u) const { 
-    return _parent[u]; 
+  HypernodeID parent(HypernodeID u) const {
+    return _tree[u].parent;
   }
 
-  size_t numChildren(HypernodeID u) const { 
-    return _children[u]; 
+  size_t numChildren(HypernodeID u) const {
+    return _tree[u].num_children;
   }
 
-  bool canMoveVertex(
-    const PartitionedHypergraph&, 
-    HypernodeID u
-  ) const {
-    return u < size() && _parent[u] != kInvalidHypernode && _children[u] == 0;
+  size_t childCapacity(HypernodeID u) const {
+    return _tree[u].capacity;
+  }
+
+  // Snapshot from the last reset(). Moves only change the tree structure.
+  HypernodeWeight subtreeWeight(HypernodeID u) const {
+    return _tree[u].subtree_weight;
+  }
+
+  // Child order may change on removal. Do not mutate the tree during traversal.
+  template<typename F>
+  void forEachChild(HypernodeID u, F&& visit) const {
+    const size_t count = numChildren(u);
+    const size_t capacity = childCapacity(u);
+    const size_t end = _tree[u].offset + std::min(count, capacity);
+
+    for (size_t i = _tree[u].offset; i < end; ++i) {
+      visit(_children[i]);
+    }
+
+    if (count > capacity) {
+      for (HypernodeID v : _overflow.at(u)) visit(v);
+    }
+  }
+
+  bool canMoveVertex(const PartitionedHypergraph&, HypernodeID u) const {
+    return u < size() && parent(u) != kInvalidHypernode && numChildren(u) == 0;
   }
 
   // Reattach a leaf to an adjacent vertex in the destination block. Return
   // its old parent if the removal made that vertex a leaf.
-  HypernodeID moveVertex(
-    const PartitionedHypergraph& phg, 
-    HypernodeID u,
-    PartitionID to, 
-    HypernodeID node_to
-  );
+  HypernodeID moveVertex(const PartitionedHypergraph& phg, HypernodeID u,
+                         PartitionID to, HypernodeID node_to);
 
  private:
-  vec<HypernodeID> _parent;
+  struct TreeNode {
+    // Absolute segment location stays fixed even if the vertex changes blocks.
+    size_t offset = 0;
+    size_t capacity = 0;
+    HypernodeID parent = kInvalidHypernode;
+    HypernodeID num_children = 0;
+    // Index in the parent's logical list: CSR segment followed by overflow.
+    HypernodeID position = kInvalidHypernode;
+    HypernodeWeight subtree_weight = 0;
+  };
+
+  void attachChild(HypernodeID p, HypernodeID u);
+  void detachChild(HypernodeID u);
+
+  size_t _extra_slots;
+  vec<TreeNode> _tree;
   vec<HypernodeID> _children;
+  std::unordered_map<HypernodeID, vec<HypernodeID>> _overflow;
 };
 
 }  // namespace mt_kahypar::parallel_connectivity

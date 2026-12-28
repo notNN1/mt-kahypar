@@ -28,6 +28,7 @@ void checkForest(const PHG& phg, const vec<Components>& components) {
   parallel_connectivity::BFSSpanningTreeConnectivity<PHG> forest;
   forest.reset(phg);
   vec<size_t> children(phg.initialNumNodes(), 0);
+  vec<HypernodeWeight> weights(phg.initialNumNodes(), 0);
   for (const auto& block : components) {
     for (const auto& component : block) {
       HypernodeID root = kInvalidHypernode;
@@ -45,11 +46,13 @@ void checkForest(const PHG& phg, const vec<Components>& components) {
           EXPECT_TRUE(adjacent);
         }
         HypernodeID v = u;
+        weights[v] += phg.nodeWeight(u);
         size_t steps = 0;
         while (forest.parent(v) != v) {
           ASSERT_LT(++steps, component.nodes.size());
           v = forest.parent(v);
           ASSERT_LT(v, phg.initialNumNodes());
+          weights[v] += phg.nodeWeight(u);
         }
         if (root == kInvalidHypernode) root = v;
         EXPECT_EQ(root, v);
@@ -57,9 +60,117 @@ void checkForest(const PHG& phg, const vec<Components>& components) {
     }
   }
   for (HypernodeID u : phg.nodes()) {
+    EXPECT_EQ(weights[u], forest.subtreeWeight(u));
     EXPECT_EQ(children[u], forest.numChildren(u));
+    EXPECT_EQ(children[u], forest.childCapacity(u));
+    size_t visited = 0;
+    forest.forEachChild(u, [&](HypernodeID v) {
+      ASSERT_LT(v, forest.size());
+      EXPECT_EQ(forest.parent(v), u);
+      ++visited;
+    });
+    EXPECT_EQ(visited, children[u]);
     EXPECT_EQ(forest.canMoveVertex(phg, u), phg.partID(u) != kInvalidPartition && children[u] == 0);
   }
+}
+
+template<typename Tree>
+vec<HypernodeID> childrenOf(const Tree& tree, HypernodeID u) {
+  vec<HypernodeID> result;
+  tree.forEachChild(u, [&](HypernodeID v) { result.push_back(v); });
+  EXPECT_EQ(result.size(), tree.numChildren(u));
+  return result;
+}
+
+TEST(ParallelSpanningTree, BuildsDisjointChildSegmentsForInterleavedBlocks) {
+  constexpr HypernodeID n = 8192;
+  vec<vec<HypernodeID>> edges;
+  for (HypernodeID u = 0; u < n; u += 2) edges.push_back({u, u + 1});
+  auto hg = ds::StaticHypergraphFactory::construct(n, edges.size(), edges);
+  StaticPartitionedHypergraph phg(8, hg);
+  for (HypernodeID u : phg.nodes()) phg.setNodePart(u, (u / 2) % 8);
+  parallel_connectivity::BFSSpanningTreeConnectivity<StaticPartitionedHypergraph> tree(1);
+  tree.reset(phg);
+  for (HypernodeID u = 0; u < n; u += 2) {
+    const auto root = tree.parent(u);
+    ASSERT_TRUE(root == u || root == u + 1);
+    EXPECT_EQ(tree.childCapacity(root), 2u);
+    EXPECT_EQ(childrenOf(tree, root), (vec<HypernodeID>{root ^ 1u}));
+  }
+}
+
+TEST(ParallelSpanningTree, FillsReservedSlotsThenPromotesOverflowOnRemoval) {
+  auto hg = ds::StaticHypergraphFactory::construct(7, 1, {{0, 1, 2, 3, 4, 5, 6}});
+  StaticPartitionedHypergraph phg(2, hg);
+  for (HypernodeID u : phg.nodes()) phg.setNodePart(u, u == 6 ? 1 : 0);
+  parallel_connectivity::BFSSpanningTreeConnectivity<StaticPartitionedHypergraph> tree(2);
+  tree.reset(phg);
+  EXPECT_EQ(tree.childCapacity(0), 7u);
+  EXPECT_EQ(tree.childCapacity(6), 2u);
+  const auto move = [&](HypernodeID u, HypernodeID p) {
+    const auto from = phg.partID(u);
+    const auto to = phg.partID(p);
+    tree.moveVertex(phg, u, to, p);
+    EXPECT_EQ(tree.parent(u), p);
+    ASSERT_TRUE(phg.changeNodePartNoSync(u, from, to, DynamicConnectivityStrategy::do_nothing));
+  };
+  for (HypernodeID u = 1; u <= 5; ++u) move(u, 6);
+  EXPECT_EQ(childrenOf(tree, 6), (vec<HypernodeID>{1, 2, 3, 4, 5}));
+  move(3, 0);  // Swap within overflow.
+  EXPECT_EQ(childrenOf(tree, 6), (vec<HypernodeID>{1, 2, 5, 4}));
+  move(1, 0);  // Promote an overflow child into CSR.
+  EXPECT_EQ(childrenOf(tree, 6), (vec<HypernodeID>{4, 2, 5}));
+  move(4, 0);
+  EXPECT_EQ(childrenOf(tree, 6), (vec<HypernodeID>{5, 2}));
+  move(5, 0);
+  move(3, 6);  // Reuse the free CSR slot.
+  EXPECT_EQ(childrenOf(tree, 6), (vec<HypernodeID>{2, 3}));
+  move(1, 6);
+  EXPECT_EQ(childrenOf(tree, 6), (vec<HypernodeID>{2, 3, 1}));
+  // Vertex 2 moved to block 1 but still owns its original segment in block 0.
+  move(4, 2);
+  EXPECT_EQ(childrenOf(tree, 2), (vec<HypernodeID>{4}));
+  EXPECT_EQ(childrenOf(tree, 0), (vec<HypernodeID>{5}));
+  EXPECT_EQ(childrenOf(tree, 6), (vec<HypernodeID>{2, 3, 1}));
+}
+
+TEST(ParallelSpanningTree, MovesUseZeroCapacityOverflowButWeightsOnlyChangeOnReset) {
+  const HypernodeWeight weights[] = {2, 3, 5, 7, 11};
+  auto hg = ds::StaticHypergraphFactory::construct(5, 1, {{0, 1, 2, 3, 4}},
+    nullptr, weights, true);
+  StaticPartitionedHypergraph phg(2, hg);
+  for (HypernodeID u : phg.nodes()) phg.setNodePart(u, u == 4 ? 1 : 0);
+  parallel_connectivity::BFSSpanningTreeConnectivity<StaticPartitionedHypergraph> tree;
+  tree.reset(phg);
+  EXPECT_EQ(tree.subtreeWeight(0), 17);
+  EXPECT_EQ(tree.subtreeWeight(4), 11);
+
+  EXPECT_EQ(tree.childCapacity(4), 0u);
+  const auto children = childrenOf(tree, 0);
+  ASSERT_EQ(children.size(), 3u);
+  const auto head = children[0], middle = children[1], tail = children[2];
+  EXPECT_EQ(tree.moveVertex(phg, middle, 1, 4), kInvalidHypernode);
+  EXPECT_EQ(childrenOf(tree, 0), (vec<HypernodeID>{head, tail}));
+  EXPECT_EQ(tree.moveVertex(phg, tail, 1, 4), kInvalidHypernode);
+  EXPECT_EQ(tree.moveVertex(phg, head, 1, 4), 0u);
+  EXPECT_TRUE(childrenOf(tree, 0).empty());
+  EXPECT_EQ(childrenOf(tree, 4), (vec<HypernodeID>{middle, tail, head}));
+  EXPECT_EQ(tree.subtreeWeight(0), 17);
+  EXPECT_EQ(tree.subtreeWeight(4), 11);
+
+  // Rebuild the original partition, then overflow the same vertex again.
+  tree.reset(phg);
+  for (HypernodeID u : {head, middle, tail}) {
+    tree.moveVertex(phg, u, 1, 4);
+    ASSERT_TRUE(phg.changeNodePartNoSync(u, 0, 1, DynamicConnectivityStrategy::do_nothing));
+  }
+  EXPECT_EQ(childrenOf(tree, 4), (vec<HypernodeID>{head, middle, tail}));
+  tree.reset(phg);
+  EXPECT_EQ(tree.subtreeWeight(0), 2);
+  HypernodeID root = tree.parent(4);
+  EXPECT_EQ(tree.subtreeWeight(root), 26);
+  EXPECT_EQ(tree.childCapacity(root), 3u);
+  EXPECT_EQ(childrenOf(tree, root).size(), 3u);
 }
 
 TEST(ParallelSpanningTree, PrioritizesNewInteriorVerticesOverQueuedBoundaryVertices) {
