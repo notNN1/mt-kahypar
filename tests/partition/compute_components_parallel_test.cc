@@ -4,6 +4,7 @@
 #include "gtest/gtest.h"
 
 #include "mt-kahypar/definitions.h"
+#include "mt-kahypar/partition/parallel_connectivity/spanning_tree_connectivity_parallel.h"
 #include "mt-kahypar/partition/refinement/gains/km1/km1_gain_cache.h"
 #include "mt-kahypar/partition/parallel_connectivity/connected_components/compute_components_parallel.h"
 
@@ -23,6 +24,82 @@ vec<vec<HypernodeID>> canonicalComponents(Components components) {
 }
 
 template<typename PHG>
+void checkForest(const PHG& phg, const vec<Components>& components) {
+  parallel_connectivity::BFSSpanningTreeConnectivity<PHG> forest;
+  forest.reset(phg);
+  vec<size_t> children(phg.initialNumNodes(), 0);
+  for (const auto& block : components) {
+    for (const auto& component : block) {
+      HypernodeID root = kInvalidHypernode;
+      for (HypernodeID u : component.nodes) {
+        const auto parent = forest.parent(u);
+        ASSERT_LT(parent, phg.initialNumNodes());
+        EXPECT_EQ(phg.partID(u), phg.partID(parent));
+        if (parent != u) {
+          ++children[parent];
+          bool adjacent = false;
+          for (HyperedgeID e : phg.incidentEdges(u)) {
+            for (HypernodeID v : phg.pins(e)) adjacent |= v == parent;
+            if (adjacent) break;
+          }
+          EXPECT_TRUE(adjacent);
+        }
+        HypernodeID v = u;
+        size_t steps = 0;
+        while (forest.parent(v) != v) {
+          ASSERT_LT(++steps, component.nodes.size());
+          v = forest.parent(v);
+          ASSERT_LT(v, phg.initialNumNodes());
+        }
+        if (root == kInvalidHypernode) root = v;
+        EXPECT_EQ(root, v);
+      }
+    }
+  }
+  for (HypernodeID u : phg.nodes()) {
+    EXPECT_EQ(children[u], forest.numChildren(u));
+    EXPECT_EQ(forest.canMoveVertex(phg, u), phg.partID(u) != kInvalidPartition && children[u] == 0);
+  }
+}
+
+TEST(ParallelSpanningTree, PrioritizesNewInteriorVerticesOverQueuedBoundaryVertices) {
+  // 0 discovers boundary vertices 1 and 2. Expanding 1 discovers interior
+  // vertex 3, which must reach 4 before the waiting boundary vertex 2.
+  auto hg = ds::StaticHypergraphFactory::construct(7, 5,
+    {{0, 1, 2}, {1, 2, 5, 6}, {1, 3}, {2, 4}, {3, 4}}, nullptr, nullptr, true);
+  StaticPartitionedHypergraph phg(3, hg);
+  for (HypernodeID u : phg.nodes()) phg.setNodePart(u, u < 5 ? 0 : 1);
+  parallel_connectivity::BFSSpanningTreeConnectivity<StaticPartitionedHypergraph> tree;
+  tree.reset(phg);
+  EXPECT_EQ(tree.parent(4), 3u);
+  EXPECT_TRUE(tree.canMoveVertex(phg, 2));
+  EXPECT_EQ(tree.parent(6), 5u);
+  EXPECT_EQ(tree.moveVertex(phg, 6, 0, 2), 5u);
+  EXPECT_TRUE(tree.canMoveVertex(phg, 5));
+  EXPECT_FALSE(tree.canMoveVertex(phg, 2));
+  tree.reset(phg);
+  EXPECT_EQ(tree.parent(6), 5u);
+  EXPECT_TRUE(tree.canMoveVertex(phg, 2));
+}
+
+TEST(ParallelSpanningTree, MatchesSequentialLeavesAndReattachesSingleton) {
+  auto hg = ds::StaticHypergraphFactory::construct(5, 3, {{0, 1}, {1, 2}, {2, 3}});
+  StaticPartitionedHypergraph phg(3, hg);
+  for (HypernodeID u : phg.nodes()) phg.setNodePart(u, u < 3 ? 0 : 1);
+  connected_components::BFSSpanningTreeConnectivity<StaticPartitionedHypergraph> sequential;
+  parallel_connectivity::BFSSpanningTreeConnectivity<StaticPartitionedHypergraph> tree;
+  sequential.reset(phg);
+  tree.reset(phg);
+  for (HypernodeID u : phg.nodes()) {
+    EXPECT_EQ(tree.canMoveVertex(phg, u), sequential.canMoveVertex(phg, u));
+  }
+  EXPECT_EQ(tree.moveVertex(phg, 3, 0, 2), kInvalidHypernode);
+  EXPECT_EQ(tree.parent(3), 2u);
+  EXPECT_EQ(tree.numChildren(3), 0u);
+  EXPECT_EQ(tree.numChildren(2), 1u);
+}
+
+template<typename PHG>
 void checkMembership(const PHG& phg) {
   vec<vec<HypernodeID>> expected(phg.k());
   for (const HypernodeID u : phg.nodes()) {
@@ -36,6 +113,7 @@ void checkMembership(const PHG& phg) {
   vec<Components> sequential, concurrent;
   connected_components::compute_components_per_block(phg, context, sequential);
   parallel_connectivity::compute_components_per_block(phg, context, concurrent);
+  checkForest(phg, sequential);
   ASSERT_EQ(sequential.size(), concurrent.size());
   for (size_t b = 0; b < sequential.size(); ++b) {
     EXPECT_EQ(canonicalComponents(sequential[b]), canonicalComponents(concurrent[b]));
@@ -196,7 +274,7 @@ TEST(ParallelConnectedComponents, MatchesSequentialAtDifferentWorkerCounts) {
       auto hg = ds::StaticHypergraphFactory::construct(n, edges.size(), edges);
       StaticPartitionedHypergraph phg(32, hg);
       for (HypernodeID u = 0; u < n; ++u) {
-        if (rng() % 10 != 0) phg.setOnlyNodePart(u, rng() % phg.k());
+        if (rng() % 10 != 0) phg.setNodePart(u, rng() % phg.k());
       }
       Components sequential, concurrent;
       connected_components::compute_components(phg, context, sequential);
@@ -205,6 +283,7 @@ TEST(ParallelConnectedComponents, MatchesSequentialAtDifferentWorkerCounts) {
       vec<Components> sequential_blocks, concurrent_blocks;
       connected_components::compute_components_per_block(phg, context, sequential_blocks);
       parallel_connectivity::compute_components_per_block(phg, context, concurrent_blocks);
+      checkForest(phg, sequential_blocks);
       ASSERT_EQ(sequential_blocks.size(), concurrent_blocks.size());
       for (size_t block = 0; block < sequential_blocks.size(); ++block) {
         EXPECT_EQ(canonicalComponents(sequential_blocks[block]), canonicalComponents(concurrent_blocks[block]));
