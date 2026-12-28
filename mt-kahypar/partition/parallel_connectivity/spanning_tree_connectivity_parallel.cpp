@@ -147,7 +147,7 @@ HypernodeID BFSSpanningTreeConnectivity<PartitionedHypergraph>::moveVertex(
   ++_children[node_to];
   
   // A singleton root points to itself but does not count itself as a child.
-  if (old != u && --_children[old_parent] == 0) return old_parent;
+  if (old_parent != u && --_children[old_parent] == 0) return old_parent;
   return kInvalidHypernode;
 }
 

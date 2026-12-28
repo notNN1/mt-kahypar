@@ -22,6 +22,7 @@
  * SOFTWARE.
  ******************************************************************************/
 
+#include "mt-kahypar/definitions.h"
 #include "mt-kahypar/partition/connected_components/spanning_tree_connectivity.h"
 #include "mt-kahypar/utils/connected_component_stats.h"
 #include <signal.h>
@@ -50,45 +51,18 @@ void BFSSpanningTreeConnectivity<PartitionedHypergraph>::reset(
         this->hn_to_parent[node] = node;
     }
 
-    // find nodes that have connections to other partitions
-    Bitset edge_colored;
-    edge_colored.resize(phg.initialNumEdges());
-
-    for (const HypernodeID& hn : phg.nodes()) {            
-        PartitionID current_partition = phg.partID(hn);
-
-        for (const HyperedgeID& he : phg.incidentEdges(hn)) {
-
-            if (edge_colored.isSet((size_t) he)) {
-                continue;
-            }
-
-            edge_colored.set((size_t) he);
-
-            for (const HypernodeID& incident_hn : phg.pins(he)) {
-
-                if (current_partition != phg.partID(incident_hn)) {
-                    this->has_connection_to_other_partition.set((size_t) hn);
-                    break;
-                }
-            }
-
-            if (this->has_connection_to_other_partition.isSet((size_t) hn)) {
-                // now all the nodes have connections to different partitions as well
-
-                for (const HypernodeID& incident_hn : phg.pins(he)) {
-                    this->has_connection_to_other_partition.set((size_t) incident_hn);
-                }
+    // Only cut hyperedges make their pins boundary vertices.
+    for (const HyperedgeID he : phg.edges()) {
+        if (phg.connectivity(he) > 1) {
+            for (const HypernodeID hn : phg.pins(he)) {
+                this->has_connection_to_other_partition.set(hn);
             }
         }
     }
 
     // do BFS with two queues
-
-    Bitset node_colored;
-    node_colored.resize(phg.initialNumNodes());
-    
-    edge_colored.reset();
+    Bitset node_colored(phg.initialNumNodes());
+    Bitset edge_colored(phg.initialNumEdges());
 
     std::queue<HypernodeID> node_queue;
     std::queue<HypernodeID> colored_node_queue;

@@ -69,6 +69,12 @@ TEST(ParallelSpanningTree, PrioritizesNewInteriorVerticesOverQueuedBoundaryVerti
     {{0, 1, 2}, {1, 2, 5, 6}, {1, 3}, {2, 4}, {3, 4}}, nullptr, nullptr, true);
   StaticPartitionedHypergraph phg(3, hg);
   for (HypernodeID u : phg.nodes()) phg.setNodePart(u, u < 5 ? 0 : 1);
+  // The cut edge at 1 must not make 3 a boundary vertex via the internal edge {1, 3}.
+  connected_components::BFSSpanningTreeConnectivity<StaticPartitionedHypergraph> sequential;
+  sequential.reset(phg);
+  EXPECT_TRUE(sequential.canMoveVertex(phg, 2));
+  EXPECT_FALSE(sequential.canMoveVertex(phg, 3));
+
   parallel_connectivity::BFSSpanningTreeConnectivity<StaticPartitionedHypergraph> tree;
   tree.reset(phg);
   EXPECT_EQ(tree.parent(4), 3u);
